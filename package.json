@@ -7,9 +7,7 @@
     "server",
     "client"
   ],
-  "engines": {
-    "node": ">=20.3"
-  },
+  "engines": { "node": "22.x" },
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm run build -w client",

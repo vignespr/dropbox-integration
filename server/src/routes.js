@@ -1,9 +1,12 @@
+// Stateless API. The browser holds the scanned catalogue and sends back what each request needs;
+// the server only holds the Dropbox token, inside the encrypted session cookie.
 const express = require("express");
 const config = require("./config");
 const dbx = require("./dropbox");
 const { runPool } = require("./pool");
-const { resetSession } = require("./sessions");
+const { sessionMiddleware, startSession, endSession, ConfigError } = require("./sessions");
 const { buildImageLinksWorkbook } = require("./export");
+const auth = require("./auth");
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|gif|bmp)$/i;
 const naturalSort = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
@@ -16,9 +19,10 @@ class HttpError extends Error {
   }
 }
 
-// Turn a Dropbox failure into something a user can act on.
-function describeError(err, session) {
+// Turn a failure into something a user can act on.
+function describeError(err) {
   if (err instanceof HttpError) return { status: err.status, code: err.code, error: err.message };
+  if (err instanceof ConfigError) return { status: 503, code: "server_config", error: err.message };
   if (err instanceof dbx.DropboxError) {
     if (err.tag === "missing_scope") {
       const scope = err.body?.error?.required_scope;
@@ -29,7 +33,6 @@ function describeError(err, session) {
       };
     }
     if (err.status === 401) {
-      if (session) session.token = null;
       return {
         status: 401,
         code: "token_invalid",
@@ -52,17 +55,13 @@ function describeError(err, session) {
 }
 
 function requireToken(req, _res, next) {
-  if (!req.session.token) {
-    return next(new HttpError(401, "Connect Dropbox with a token first.", "not_connected"));
-  }
+  if (!req.session) return next(new HttpError(401, "Connect Dropbox with a token first.", "not_connected"));
   next();
 }
 
-function publicSession(s) {
-  return { connected: Boolean(s.token), account: s.account, root: s.root, styles: s.styles };
-}
+const publicSession = (s) => ({ connected: Boolean(s), account: s?.account ?? null });
 
-// Server-sent events over a POST response. Aborts `signal` if the client disconnects.
+// Server-sent events over a POST response. `signal` aborts if the client disconnects.
 function openStream(res) {
   res.status(200).set({
     "Content-Type": "text/event-stream",
@@ -86,39 +85,64 @@ function openStream(res) {
   };
 }
 
-// One running job of each kind per session: a new scan cancels the old scan.
-function startJob(session, kind, streamSignal) {
-  session.jobs[kind]?.abort();
-  const ctrl = new AbortController();
-  session.jobs[kind] = ctrl;
-  return {
-    signal: AbortSignal.any([ctrl.signal, streamSignal]),
-    finish() {
-      if (session.jobs[kind] === ctrl) delete session.jobs[kind];
-    },
-  };
-}
-
-function findStyle(session, code) {
-  const style = session.styles.find((s) => s.code === code);
-  if (!style) throw new HttpError(404, `Style "${code}" isn't in the current catalogue.`, "not_found");
-  return style;
-}
-
-function stringArray(value, field) {
+function stringArray(value, field, max) {
   if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
     throw new HttpError(400, `"${field}" must be an array of strings.`, "bad_request");
   }
+  if (value.length > max) throw new HttpError(413, `Too many items in "${field}" (max ${max}).`, "too_large");
   return value;
 }
 
+const isDropboxFilePath = (p) => typeof p === "string" && p.startsWith("/") && p.length <= 1024;
+
 const router = express.Router();
+// Inside the router so their errors reach the JSON error handler below.
+router.use(auth.authMiddleware, sessionMiddleware);
 
 router.get("/health", (_req, res) => res.json({ ok: true }));
 
+// ── App login ───────────────────────────────────────────────────────────────
+router.get("/auth/session", (req, res) => {
+  res.json({ authenticated: Boolean(req.user), user: req.user });
+});
+
+router.post("/auth/login", async (req, res) => {
+  const username = typeof req.body?.username === "string" ? req.body.username : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!username || !password) throw new HttpError(400, "Enter your username and password.", "bad_request");
+  if (username.length > 256 || password.length > 1024) throw new HttpError(400, "Username or password is too long.", "bad_request");
+  auth.credentials(); // 503 if login isn't configured
+  const ip = req.ip || "unknown";
+  if (auth.isLockedOut(ip)) {
+    const minutes = Math.round(config.loginLockoutMs / 60000);
+    throw new HttpError(429, `Too many failed sign-in attempts. Wait ${minutes} minutes and try again.`, "locked_out");
+  }
+  if (!auth.checkCredentials(username, password)) {
+    auth.recordFailure(ip);
+    await new Promise((r) => setTimeout(r, config.loginFailureDelayMs));
+    throw new HttpError(401, "Incorrect username or password.", "login_failed");
+  }
+  auth.clearFailures(ip);
+  auth.startLogin(req, res, username);
+  res.json({ authenticated: true, user: req.user });
+});
+
+// Signing out also forgets the Dropbox token.
+router.post("/auth/logout", (req, res) => {
+  auth.endLogin(req, res);
+  endSession(req, res);
+  res.json({ authenticated: false, user: null });
+});
+
+// Everything below needs a signed-in user.
+router.use((req, _res, next) => {
+  if (!req.user) return next(new HttpError(401, "Please sign in.", "unauthenticated"));
+  next();
+});
+
 router.get("/session", (req, res) => res.json(publicSession(req.session)));
 
-// Step 1: verify and store a pasted token.
+// Step 1: verify a pasted token and seal it into the session cookie.
 router.post("/token", async (req, res) => {
   const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
   if (!token) throw new HttpError(400, "Paste a Dropbox access token.", "bad_request");
@@ -129,23 +153,21 @@ router.post("/token", async (req, res) => {
   try {
     acct = await dbx.getAccount(token);
   } catch (err) {
-    // Describe without the session, so a mistyped token doesn't disconnect a working one.
+    // A mistyped token is a form error: leave any working session alone.
     const { status, code, error } = describeError(err);
     if (code === "token_invalid") {
-      throw new HttpError(401, "Dropbox rejected this token. Check it was copied in full and hasn't expired.", code);
+      throw new HttpError(401, "Dropbox rejected this token. Check it was copied in full and hasn't expired.", "token_rejected");
     }
     throw new HttpError(status, error, code);
   }
-  const session = req.session;
-  if (session.account?.id !== acct.account_id) resetSession(session); // different account: drop old catalogue
-  session.token = token;
-  session.account = { id: acct.account_id, name: acct.name?.display_name || "Dropbox user", email: acct.email || null };
-  res.json(publicSession(session));
+  const account = { id: acct.account_id, name: acct.name?.display_name || "Dropbox user", email: acct.email || null };
+  startSession(req, res, { token, account });
+  res.json(publicSession(req.session));
 });
 
 router.delete("/token", (req, res) => {
-  resetSession(req.session);
-  res.json(publicSession(req.session));
+  endSession(req, res);
+  res.json(publicSession(null));
 });
 
 // Step 1: folder picker (folders only).
@@ -159,149 +181,116 @@ router.post("/browse", requireToken, async (req, res) => {
   res.json({ path, folders });
 });
 
-// Step 1: scan — each subfolder is a style code, its image files are the style's images.
+// Step 1: scan. Each subfolder is a style code; its image files are the style's images.
 router.post("/scan", requireToken, async (req, res) => {
-  const session = req.session;
-  const token = session.token;
+  const token = req.session.token;
   const root = dbx.normalizePath(req.body?.path);
-  const stream = openStream(res);
-  const job = startJob(session, "scan", stream.signal);
-  try {
-    const folders = (await dbx.listFolder(token, root, { signal: job.signal }))
-      .filter((e) => e[".tag"] === "folder")
-      .sort((a, b) => naturalSort(a.name, b.name));
-    if (folders.length === 0) {
-      throw new HttpError(422, "No subfolders (style codes) found in this folder.", "empty_folder");
-    }
-    stream.send("start", { total: folders.length });
 
-    const found = new Array(folders.length);
-    let done = 0;
+  // List the top level before opening the stream, so a dead token or bad path is an
+  // ordinary JSON error (and an expired token's cookie can still be cleared).
+  const folders = (await dbx.listFolder(token, root))
+    .filter((e) => e[".tag"] === "folder")
+    .sort((a, b) => naturalSort(a.name, b.name));
+  if (folders.length === 0) {
+    throw new HttpError(422, "No subfolders (style codes) found in this folder.", "empty_folder");
+  }
+
+  const stream = openStream(res);
+  stream.send("start", { total: folders.length });
+  const found = new Array(folders.length);
+  let done = 0;
+  try {
     await runPool(
       folders,
       config.scanConcurrency,
       async (folder, i) => {
-        const files = (await dbx.listFolder(token, folder.path_lower, { signal: job.signal }))
+        const files = (await dbx.listFolder(token, folder.path_lower, { signal: stream.signal }))
           .filter((e) => e[".tag"] === "file" && IMAGE_EXT.test(e.name))
           .sort((a, b) => naturalSort(a.name, b.name))
-          .map((e) => ({ name: e.name, path: e.path_lower, url: null }));
+          .map((e) => ({ name: e.name, path: e.path_lower }));
         found[i] = { code: folder.name, files };
         stream.send("progress", { done: ++done, total: folders.length, code: folder.name, imageCount: files.length });
       },
-      { signal: job.signal },
+      { signal: stream.signal },
     );
-    if (job.signal.aborted) return;
-
-    // Keep links already fetched for files that are still present.
-    const knownUrls = new Map(session.styles.flatMap((s) => s.files.map((f) => [f.path, f.url])));
+    if (stream.signal.aborted) return;
     const styles = found.filter((s) => s.files.length > 0);
-    for (const style of styles) for (const f of style.files) f.url = knownUrls.get(f.path) || null;
-
-    session.root = root || "/";
-    session.styles = styles;
-    session.paths = new Set(styles.flatMap((s) => s.files.map((f) => f.path)));
-    stream.send("done", { root: session.root, styles, emptyFolders: folders.length - styles.length });
+    stream.send("done", { root: root || "/", styles, emptyFolders: folders.length - styles.length });
   } catch (err) {
-    if (!job.signal.aborted) {
-      const { code, error } = describeError(err, session);
-      stream.send("error", { code, error });
-    }
+    if (!stream.signal.aborted) stream.send("error", describeError(err));
   } finally {
-    job.finish();
     stream.end();
   }
 });
 
-// Step 2: add style codes that aren't in Dropbox.
-router.post("/styles", (req, res) => {
-  const codes = stringArray(req.body?.codes, "codes").map((c) => c.trim()).filter(Boolean);
-  const existing = new Set(req.session.styles.map((s) => s.code));
-  for (const code of codes) {
-    if (!existing.has(code)) {
-      req.session.styles.push({ code, manual: true, files: [] });
-      existing.add(code);
-    }
-  }
-  res.json({ styles: req.session.styles });
-});
-
-// Step 2: set a style's image list (reorder and/or remove). Paths must be a subset of the current list.
-router.put("/styles/:code/files", (req, res) => {
-  const style = findStyle(req.session, req.params.code);
-  const paths = stringArray(req.body?.paths, "paths");
-  const byPath = new Map(style.files.map((f) => [f.path, f]));
-  if (new Set(paths).size !== paths.length || paths.some((p) => !byPath.has(p))) {
-    throw new HttpError(400, "Image list doesn't match this style's images. Reload and try again.", "bad_request");
-  }
-  style.files = paths.map((p) => byPath.get(p)); // same objects, so in-flight link fetches still land
-  res.json({ style });
-});
-
-// Step 2: fetch public share links for every image without one, streaming progress.
+// Step 2: create or reuse a public share link for each posted file path, streaming results.
 router.post("/links", requireToken, async (req, res) => {
-  const session = req.session;
-  const token = session.token;
-  const wanted = req.body?.codes == null ? null : new Set(stringArray(req.body.codes, "codes"));
-  const tasks = [];
-  for (const style of session.styles) {
-    if (wanted && !wanted.has(style.code)) continue;
-    for (const file of style.files) if (!file.url) tasks.push({ code: style.code, file });
+  const token = req.session.token;
+  const paths = [...new Set(stringArray(req.body?.paths, "paths", config.maxPathsPerRequest))];
+  if (!paths.every(isDropboxFilePath)) {
+    throw new HttpError(400, "Every path must be a Dropbox path starting with /.", "bad_request");
   }
+
+  // Check the token before streaming, for the same reason as /scan.
+  if (paths.length) await dbx.getAccount(token);
 
   const stream = openStream(res);
-  const job = startJob(session, "links", stream.signal);
   let done = 0;
   let failed = 0;
-  stream.send("start", { total: tasks.length });
+  stream.send("start", { total: paths.length });
   try {
     await runPool(
-      tasks,
+      paths,
       config.linkConcurrency,
-      async ({ code, file }) => {
+      async (path) => {
         try {
-          file.url = await dbx.getShareLink(token, file.path, { signal: job.signal });
-          stream.send("progress", { done: ++done, total: tasks.length, code, path: file.path, url: file.url });
+          const url = await dbx.getShareLink(token, path, { signal: stream.signal });
+          stream.send("progress", { done: ++done, total: paths.length, path, url });
         } catch (err) {
-          if (job.signal.aborted) return;
-          if (err.status === 401) throw err; // token is dead: stop everything
+          if (stream.signal.aborted) return;
+          if (err.status === 401) throw err; // token died mid-run: stop everything
           failed++;
-          const { error } = describeError(err);
-          stream.send("progress", { done: ++done, total: tasks.length, code, path: file.path, error });
+          stream.send("progress", { done: ++done, total: paths.length, path, error: describeError(err).error });
         }
       },
-      { signal: job.signal },
+      { signal: stream.signal },
     );
-    if (!job.signal.aborted) stream.send("done", { total: tasks.length, failed });
+    if (!stream.signal.aborted) stream.send("done", { total: paths.length, failed });
   } catch (err) {
-    if (!job.signal.aborted) {
-      const { code, error } = describeError(err, session);
-      stream.send("error", { code, error });
-    }
+    if (!stream.signal.aborted) stream.send("error", describeError(err));
   } finally {
-    job.finish();
     stream.end();
   }
 });
 
-// Thumbnail proxy: only for files in this session's scanned catalogue.
+// Thumbnail proxy for image files in the connected Dropbox.
 router.get("/thumbnail", requireToken, async (req, res) => {
   const path = String(req.query.path || "");
   const size = dbx.THUMB_SIZES.has(req.query.size) ? req.query.size : "w256h256";
-  if (!req.session.paths.has(path)) throw new HttpError(404, "Unknown image.", "not_found");
+  if (!isDropboxFilePath(path) || !IMAGE_EXT.test(path)) throw new HttpError(404, "Not an image path.", "not_found");
   try {
     const image = await dbx.getThumbnail(req.session.token, path, size);
     res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=3600" }).send(image);
   } catch (err) {
-    const { status, code, error } = describeError(err, req.session);
-    res.status(status === 401 ? 401 : 404).json({ code, error });
+    const { status, code, error } = describeError(err);
+    if (status === 401) {
+      endSession(req, res);
+      return res.status(401).json({ code, error });
+    }
+    res.status(404).json({ code, error });
   }
 });
 
-// Step 2: Excel export (Style Code + Image Link columns).
+// Step 2: Excel export. The browser posts the styles in order, each with its links in order.
 router.post("/export", async (req, res) => {
-  const wanted = req.body?.codes == null ? null : new Set(stringArray(req.body.codes, "codes"));
-  const styles = req.session.styles.filter((s) => !wanted || wanted.has(s.code));
-  if (styles.length === 0) throw new HttpError(400, "No styles to export.", "bad_request");
+  const raw = req.body?.styles;
+  if (!Array.isArray(raw) || raw.length === 0) throw new HttpError(400, "No styles to export.", "bad_request");
+  if (raw.length > config.maxPathsPerRequest) throw new HttpError(413, "Too many styles to export.", "too_large");
+  const styles = raw.map((s) => {
+    if (typeof s?.code !== "string" || !s.code.trim()) throw new HttpError(400, "Each style needs a code.", "bad_request");
+    const links = stringArray(s.links ?? [], "links", 1000).map((l) => l.slice(0, 2048));
+    return { code: s.code.slice(0, 255), files: links.map((url) => ({ url })) };
+  });
   const wb = buildImageLinksWorkbook(styles);
   const filename = `image_links_${new Date().toISOString().slice(0, 10)}.xlsx`;
   res.set({
@@ -317,8 +306,10 @@ router.use((_req, _res, next) => next(new HttpError(404, "Not found.", "not_foun
 // eslint-disable-next-line no-unused-vars
 router.use((err, req, res, _next) => {
   if (err.type === "entity.parse.failed") err = new HttpError(400, "Invalid JSON body.", "bad_request");
-  const { status, code, error } = describeError(err, req.session);
+  if (err.type === "entity.too.large") err = new HttpError(413, "Request is too large.", "too_large");
+  const { status, code, error } = describeError(err);
   if (res.headersSent) return res.end();
+  if (code === "token_invalid") endSession(req, res); // Dropbox says the token is dead: forget it
   res.status(status).json({ code, error });
 });
 

@@ -1,12 +1,5 @@
 import React, { useState } from "react";
-import {
-  DndContext,
-  KeyboardSensor,
-  PointerSensor,
-  closestCenter,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
+import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors } from "@dnd-kit/core";
 import {
   SortableContext,
   arrayMove,
@@ -15,6 +8,7 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { AlertCircle, Check, ChevronLeft, ChevronRight, Copy, GripVertical, Link2, Trash2 } from "lucide-react";
 import Thumb from "./Thumb.jsx";
 import { copyText } from "../clipboard.js";
 
@@ -33,73 +27,88 @@ function SortableImage({ file, index, count, onMove, onRemove, copied, onCopy })
       <div
         ref={setActivatorNodeRef}
         className="image-card-thumb"
-        title="Drag to reorder (or focus and use Space + arrow keys)"
+        title="Drag to reorder (or focus and use Space, then arrow keys)"
         {...attributes}
         {...listeners}
         aria-label={`Image ${index + 1}: ${file.name}. Drag to reorder.`}
       >
         <Thumb path={file.path} alt={file.name} />
-        <span className="image-index">#{index + 1}</span>
-        <span className="image-grip" aria-hidden="true">⣿</span>
+        <span className="image-index">{index + 1}</span>
+        <span className="image-grip" aria-hidden="true">
+          <GripVertical size={14} />
+        </span>
       </div>
 
       <div className="image-name truncate" title={file.name}>
         {file.name}
       </div>
 
-      <div className="flex gap-4 mb-4">
-        <button type="button" className="mini-btn flex-1" disabled={index === 0} onClick={() => onMove(index, -1)} aria-label="Move left">
-          ←
+      <div className="image-actions">
+        <button type="button" className="icon-btn" disabled={index === 0} onClick={() => onMove(index, -1)} aria-label="Move left" title="Move left">
+          <ChevronLeft size={17} />
         </button>
         <button
           type="button"
-          className="mini-btn flex-1"
+          className="icon-btn"
           disabled={index === count - 1}
           onClick={() => onMove(index, 1)}
           aria-label="Move right"
+          title="Move right"
         >
-          →
+          <ChevronRight size={17} />
+        </button>
+        <span className="spacer" />
+        {file.url && (
+          <button
+            type="button"
+            className={`icon-btn ${copied ? "ok" : ""}`}
+            onClick={() => onCopy(file.url)}
+            aria-label={copied ? "Link copied" : "Copy link"}
+            title={copied ? "Copied!" : "Copy link"}
+          >
+            {copied ? <Check size={16} /> : <Copy size={16} />}
+          </button>
+        )}
+        <button
+          type="button"
+          className="icon-btn danger remove-btn"
+          onClick={() => setConfirming(true)}
+          aria-label="Remove image"
+          title="Remove from list"
+        >
+          <Trash2 size={16} />
         </button>
       </div>
 
-      {confirming ? (
-        <div className="flex gap-4 mb-4">
-          <button type="button" className="mini-btn danger flex-1" onClick={() => onRemove(index)}>
+      {confirming && (
+        <div className="confirm">
+          <button type="button" className="btn btn-danger confirm-remove" onClick={() => onRemove(index)}>
             Remove
           </button>
-          <button type="button" className="mini-btn flex-1" onClick={() => setConfirming(false)}>
+          <button type="button" className="btn btn-secondary" onClick={() => setConfirming(false)}>
             Keep
           </button>
         </div>
-      ) : (
-        <button type="button" className="mini-btn dashed w-full mb-4" onClick={() => setConfirming(true)}>
-          🗑 Remove
-        </button>
       )}
 
-      {file.error && !file.url && (
-        <div className="image-error" title={file.error}>
-          ⚠ {file.error}
-        </div>
-      )}
       {file.url ? (
-        <>
-          <div className="image-link mono truncate" title={file.url}>
-            {file.url.replace("https://www.dropbox.com/", "dropbox.com/")}
-          </div>
-          <button type="button" className={`mini-btn w-full ${copied ? "success" : "accent"}`} onClick={() => onCopy(file.url)}>
-            {copied ? "✓ Copied!" : "📋 Copy Link"}
-          </button>
-        </>
+        <a className="image-link" href={file.url} target="_blank" rel="noreferrer" title={file.url}>
+          <Link2 size={13} /> <span className="truncate">Link ready</span>
+        </a>
+      ) : file.error ? (
+        <div className="image-link failed" title={file.error}>
+          <AlertCircle size={13} /> <span className="truncate">{file.error}</span>
+        </div>
       ) : (
-        !file.error && <div className="text-xs text-muted center">No link yet</div>
+        <div className="image-link pending">
+          <Link2 size={13} /> No link yet
+        </div>
       )}
     </div>
   );
 }
 
 export default function ImageRow({ style, onCommit }) {
-  const [status, setStatus] = useState(null); // saving | saved | error
   const [copied, setCopied] = useState(null);
   const files = style.files;
   const sensors = useSensors(
@@ -107,12 +116,7 @@ export default function ImageRow({ style, onCommit }) {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const commit = async (next) => {
-    setStatus("saving");
-    const ok = await onCommit(style.code, next, files);
-    setStatus(ok ? "saved" : "error");
-    if (ok) setTimeout(() => setStatus((s) => (s === "saved" ? null : s)), 1800);
-  };
+  const commit = (next) => onCommit(style.code, next);
 
   const onDragEnd = ({ active, over }) => {
     if (!over || active.id === over.id) return;
@@ -129,28 +133,27 @@ export default function ImageRow({ style, onCommit }) {
   };
 
   const allLinks = files.map((f) => f.url).filter(Boolean);
+  const allCopied = allLinks.length > 0 && copied === allLinks.join("\n");
 
   return (
-    <div className="image-row">
+    <section className="image-row" aria-label={`Style ${style.code}`} data-code={style.code}>
       <div className="image-row-head">
-        <div className="text-accent strong">{style.code}</div>
-        <div className="text-sm text-muted">
-          {files.length} image{files.length === 1 ? "" : "s"}
-        </div>
-        {status && (
-          <div className={`text-xs strong ${status === "saved" ? "text-green" : status === "error" ? "text-red" : "text-gold"}`}>
-            {status === "saving" ? "Saving order…" : status === "saved" ? "✓ Order saved" : "Couldn't save"}
+        <div className="grow">
+          <div className="image-row-title">{style.code}</div>
+          <div className="small muted image-count">
+            {files.length} image{files.length === 1 ? "" : "s"}
+            {files.length > 0 && ` · ${allLinks.length} with links`}
           </div>
-        )}
+        </div>
         {allLinks.length > 0 && (
-          <button type="button" className="btn btn-ghost btn-xs mt-8" onClick={() => copy(allLinks.join("\n"))}>
-            {copied === allLinks.join("\n") ? "✓ Copied" : "📋 Copy All Links"}
+          <button type="button" className={`btn btn-sm ${allCopied ? "btn-success" : "btn-secondary"}`} onClick={() => copy(allLinks.join("\n"))}>
+            {allCopied ? <Check size={15} /> : <Copy size={15} />} {allCopied ? "Copied" : "Copy All Links"}
           </button>
         )}
       </div>
       <div className="image-row-body">
         {files.length === 0 ? (
-          <div className="text-muted text-sm self-center">No images</div>
+          <div className="image-row-empty">No images. This style will be exported with empty link columns.</div>
         ) : (
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
             <SortableContext items={files.map((f) => f.path)} strategy={horizontalListSortingStrategy}>
@@ -170,6 +173,6 @@ export default function ImageRow({ style, onCommit }) {
           </DndContext>
         )}
       </div>
-    </div>
+    </section>
   );
 }

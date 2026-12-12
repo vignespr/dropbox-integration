@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { Check, ChevronRight, CornerLeftUp, Folder, FolderOpen, Home, Loader2, X } from "lucide-react";
 import { api } from "../api.js";
+import Alert from "./Alert.jsx";
 
 export default function FolderBrowser({ initialPath, onSelect, onClose, onError }) {
   const [path, setPath] = useState(initialPath || "");
@@ -40,57 +42,68 @@ export default function FolderBrowser({ initialPath, onSelect, onClose, onError 
 
   return (
     <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Browse Dropbox folders">
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="browse-title">
         <div className="modal-header">
           <div>
-            <div className="card-title m-0">📂 Browse Dropbox</div>
-            <div className="breadcrumbs">
-              {crumbs.map((c, i) => (
-                <React.Fragment key={c.path}>
-                  {i > 0 && <span className="text-muted">/</span>}
-                  <button type="button" className="crumb" onClick={() => open(c.path)} disabled={i === crumbs.length - 1}>
-                    {c.name}
-                  </button>
-                </React.Fragment>
-              ))}
-            </div>
+            <h2 id="browse-title" className="modal-title">
+              Choose a folder
+            </h2>
+            <p className="small muted">Open folders to find the one that holds your style-code folders.</p>
           </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close">
-            ✕
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+            <X size={18} />
           </button>
         </div>
+        <nav className="breadcrumbs" aria-label="Current folder">
+          {crumbs.map((c, i) => (
+            <React.Fragment key={c.path}>
+              {i > 0 && <ChevronRight size={14} className="crumb-sep" aria-hidden="true" />}
+              <button type="button" className="crumb" onClick={() => open(c.path)} disabled={i === crumbs.length - 1}>
+                {i === 0 ? <Home size={14} style={{ verticalAlign: "-2px", marginRight: 4 }} /> : null}
+                {c.name}
+              </button>
+            </React.Fragment>
+          ))}
+        </nav>
 
         <div className="modal-body">
           {folders === null ? (
             <div className="empty">
-              <span className="spinner" /> Loading…
+              <Loader2 size={22} className="spin" /> Loading folders…
             </div>
           ) : (
             <>
-              {error && <div className="alert alert-error m-12">{error}</div>}
+              {error && <Alert type="error" className="mb-16">{error}</Alert>}
               {path && (
-                <button type="button" className="folder-row text-muted" onClick={() => open(crumbs[crumbs.length - 2].path)}>
-                  ⬆️ <span className="mono">.. (up one level)</span>
+                <button type="button" className="folder-row up" onClick={() => open(crumbs[crumbs.length - 2].path)}>
+                  <CornerLeftUp size={18} /> Up one level
                 </button>
               )}
               {folders.map((f) => (
                 <button type="button" key={f.path} className="folder-row" onClick={() => open(f.path)}>
-                  📁 <span className="mono">{f.name}</span>
+                  <Folder size={20} fill="#dbeafe" /> <span className="truncate">{f.name}</span>
+                  <ChevronRight size={16} className="chev" />
                 </button>
               ))}
-              {folders.length === 0 && !error && <div className="empty">No subfolders here</div>}
+              {folders.length === 0 && !error && (
+                <div className="empty">
+                  <FolderOpen size={26} /> No subfolders here. You can still select this folder.
+                </div>
+              )}
             </>
           )}
         </div>
 
         <div className="modal-footer">
-          <span className="mono text-sm text-accent truncate">{path || "/"}</span>
-          <div className="flex gap-8">
+          <span className="modal-path" title={path || "/"}>
+            {path || "/"}
+          </span>
+          <div className="row">
             <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
               Cancel
             </button>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => onSelect(path)} disabled={folders === null}>
-              ✓ Select This Folder
+              <Check size={16} /> Select This Folder
             </button>
           </div>
         </div>

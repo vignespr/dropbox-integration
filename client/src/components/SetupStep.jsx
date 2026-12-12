@@ -1,9 +1,23 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ArrowRight, Check, ChevronRight, CircleHelp, Cloud, Eye, EyeOff, FolderOpen, Loader2, ScanSearch } from "lucide-react";
 import { api, stream } from "../api.js";
 import FolderBrowser from "./FolderBrowser.jsx";
 import ProgressBar from "./ProgressBar.jsx";
+import Alert from "./Alert.jsx";
 
 const LOCAL_PATH = /^([A-Za-z]:[\\/]|\\\\|~\/|\/Users\/|\/home\/)/;
+
+function CardHead({ num, done, title, desc }) {
+  return (
+    <div className="card-head">
+      <span className={`card-num ${done ? "done" : ""}`}>{done ? <Check size={16} strokeWidth={3} /> : num}</span>
+      <div>
+        <h2 className="card-title">{title}</h2>
+        {desc && <p className="card-desc">{desc}</p>}
+      </div>
+    </div>
+  );
+}
 
 function TokenCard({ session, onConnected }) {
   const [editing, setEditing] = useState(!session.connected);
@@ -31,54 +45,90 @@ function TokenCard({ session, onConnected }) {
     setBusy(false);
   };
 
+  const connected = session.connected && !editing;
+
   return (
-    <section className="card mb-20">
-      <h2 className="card-title">🔑 Dropbox API Token</h2>
-      {session.connected && !editing ? (
-        <div className="flex items-center justify-between gap-12">
-          <div className="alert alert-success flex-1">
-            ✓ Connected as <strong>{session.account.name}</strong>
-            {session.account.email && <span className="text-muted"> · {session.account.email}</span>}
+    <section className="card">
+      <CardHead
+        num={1}
+        done={session.connected}
+        title="Connect your Dropbox"
+        desc={connected ? null : "Paste an access token from your Dropbox app. It stays on the server and is never shown again."}
+      />
+      {connected ? (
+        <div className="connected">
+          <span className="connected-icon">
+            <Cloud size={20} />
+          </span>
+          <div className="connected-text">
+            <strong>Connected as {session.account.name}</strong>
+            {session.account.email && <span>{session.account.email}</span>}
           </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(true)}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(true)}>
             Use a different token
           </button>
         </div>
       ) : (
         <form onSubmit={connect}>
-          <p className="card-subtitle">
-            In the{" "}
-            <a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noreferrer">
-              Dropbox App Console
-            </a>
-            , open your app → <strong>Permissions</strong> and enable <code>files.metadata.read</code>,{" "}
-            <code>files.content.read</code>, <code>sharing.read</code> and <code>sharing.write</code>, then go to{" "}
-            <strong>Settings</strong> → <strong>Generate access token</strong>. Generated tokens expire after about 4
-            hours.
-          </p>
-          <div className="form-group">
+          <details className="help">
+            <summary>
+              <CircleHelp size={17} /> How do I get a token?
+              <ChevronRight size={16} className="chev" />
+            </summary>
+            <ol>
+              <li>
+                Open the{" "}
+                <a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noreferrer">
+                  Dropbox App Console
+                </a>{" "}
+                and select your app (or create one).
+              </li>
+              <li>
+                On the <strong>Permissions</strong> tab, tick <code>files.metadata.read</code>,{" "}
+                <code>files.content.read</code>, <code>sharing.read</code> and <code>sharing.write</code>, then{" "}
+                <strong>Submit</strong>.
+              </li>
+              <li>
+                On the <strong>Settings</strong> tab, click <strong>Generate</strong> under “Generated access token” and
+                copy it here.
+              </li>
+              <li>Generated tokens expire after about 4 hours. If that happens, just paste a new one.</li>
+            </ol>
+          </details>
+          <div className="field">
             <label htmlFor="token">Access token</label>
-            <div className="flex gap-8">
+            <div className="input-wrap">
               <input
                 id="token"
                 className="input mono"
                 type={show ? "text" : "password"}
-                placeholder="sl.xxxxxxxxxxxxxxxxxxxx…"
+                placeholder="sl.u.AbCdEf…"
                 autoComplete="off"
                 spellCheck={false}
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
               />
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShow(!show)}>
-                {show ? "Hide" : "Show"}
+              <button
+                type="button"
+                className="reveal"
+                onClick={() => setShow(!show)}
+                aria-label={show ? "Hide token" : "Show token"}
+                title={show ? "Hide token" : "Show token"}
+              >
+                {show ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
             </div>
           </div>
-          <div className="flex gap-8">
+          {error && (
+            <Alert type="error" className="mb-16">
+              {error}
+            </Alert>
+          )}
+          <div className="row">
             <button type="submit" className="btn btn-primary" disabled={!token.trim() || busy}>
               {busy ? (
                 <>
-                  <span className="spinner" /> Verifying…
+                  <Loader2 size={17} className="spin" /> Verifying…
                 </>
               ) : (
                 "Verify & Connect"
@@ -90,7 +140,6 @@ function TokenCard({ session, onConnected }) {
               </button>
             )}
           </div>
-          {error && <div className="alert alert-error mt-12">{error}</div>}
         </form>
       )}
     </section>
@@ -106,6 +155,11 @@ function ScanCard({ session, onScanned, onError }) {
   const abortRef = useRef(null);
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  // Losing the connection closes the folder browser, so it doesn't reappear after reconnecting.
+  useEffect(() => {
+    if (!session.connected) setBrowsing(false);
+  }, [session.connected]);
 
   const scan = async (e) => {
     e.preventDefault();
@@ -140,61 +194,73 @@ function ScanCard({ session, onScanned, onError }) {
   };
 
   const scanning = progress !== null;
+  const disabled = !session.connected;
 
   return (
-    <section className="card mb-20">
-      <h2 className="card-title">📂 Scan Product Folder</h2>
-      <p className="card-subtitle">
-        Choose the Dropbox folder that holds one subfolder per style code (for example <code>/Products/Season2025</code>
-        ). Each subfolder's name becomes a style code and the images inside it are catalogued.
-      </p>
+    <section className="card">
+      <CardHead
+        num={2}
+        done={session.styles.length > 0}
+        title="Choose your product folder"
+        desc="Pick the folder that has one subfolder per style code. Each subfolder name becomes a style code, and its images are collected."
+      />
+      {disabled && (
+        <Alert type="info" className="mb-16">
+          Connect Dropbox first, then you can browse your folders here.
+        </Alert>
+      )}
       <form onSubmit={scan}>
-        <div className="form-group">
-          <label htmlFor="folder">Dropbox folder path</label>
-          <div className="flex gap-8">
+        <div className="field">
+          <label htmlFor="folder">Dropbox folder</label>
+          <div className="input-row">
             <input
               id="folder"
               className="input mono"
-              placeholder="/YourFolder/StyleCodeParent"
+              placeholder="/Products/Season2025"
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
-              disabled={!session.connected || scanning}
+              disabled={disabled || scanning}
             />
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm nowrap"
-              onClick={() => setBrowsing(true)}
-              disabled={!session.connected || scanning}
-            >
-              📂 Browse
+            <button type="button" className="btn btn-secondary" onClick={() => setBrowsing(true)} disabled={disabled || scanning}>
+              <FolderOpen size={17} /> Browse
             </button>
           </div>
+          <p className="field-hint">
+            Example layout: <code>/Products/Season2025/STYLE001/front.jpg</code>
+          </p>
         </div>
         {scanning ? (
-          <div className="flex items-center gap-12">
-            <ProgressBar done={progress.done} total={progress.total} />
-            <span className="text-sm text-muted nowrap">
-              {progress.total ? `${progress.done}/${progress.total} folders` : "Listing folders…"}
-            </span>
+          <div className="row">
+            <div className="grow">
+              <ProgressBar
+                done={progress.done}
+                total={progress.total}
+                label={progress.total ? `${progress.done} of ${progress.total} folders` : "Looking for style folders…"}
+              />
+            </div>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => abortRef.current?.abort()}>
               Cancel
             </button>
           </div>
         ) : (
-          <button type="submit" className="btn btn-primary" disabled={!session.connected || !folder.trim()}>
-            🔍 Scan Folder
+          <button type="submit" className="btn btn-primary" disabled={disabled || !folder.trim()}>
+            <ScanSearch size={17} /> Scan Folder
           </button>
         )}
       </form>
-      {error && <div className="alert alert-error mt-12">{error}</div>}
+      {error && (
+        <Alert type="error" className="mt-16">
+          {error}
+        </Alert>
+      )}
       {result && (
-        <div className="alert alert-success mt-12">
-          Found {result.count} style code{result.count === 1 ? "" : "s"} with images.
+        <Alert type="success" className="mt-16">
+          Found <strong>{result.count}</strong> style code{result.count === 1 ? "" : "s"} with images.
           {result.emptyFolders > 0 &&
             ` ${result.emptyFolders} subfolder${result.emptyFolders === 1 ? " has" : "s have"} no images and ${result.emptyFolders === 1 ? "was" : "were"} skipped.`}
-        </div>
+        </Alert>
       )}
-      {browsing && session.connected && (
+      {browsing && (
         <FolderBrowser
           initialPath={folder.trim().startsWith("/") ? folder.trim() : ""}
           onError={onError}
@@ -210,31 +276,31 @@ function ScanCard({ session, onScanned, onError }) {
 }
 
 function ScanResults({ styles }) {
+  const images = styles.reduce((n, s) => n + s.files.length, 0);
   return (
-    <section className="card mb-20">
-      <div className="flex items-center gap-12 mb-16">
-        <h2 className="card-title m-0">✅ Scan Results</h2>
-        <span className="badge badge-green">{styles.length} style codes</span>
+    <section className="card">
+      <div className="row wrap mb-16">
+        <h2 className="card-title grow">Scan Results</h2>
+        <span className="badge badge-primary">{styles.length} style codes</span>
+        <span className="badge">{images} images</span>
       </div>
-      <div className="table-wrapper">
+      <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>#</th>
-              <th>Style Code</th>
-              <th>Images</th>
+              <th style={{ width: 56 }}>#</th>
+              <th>Style code</th>
+              <th style={{ width: 90 }}>Images</th>
               <th>Files</th>
             </tr>
           </thead>
           <tbody>
             {styles.map((s, i) => (
               <tr key={s.code}>
-                <td className="text-muted mono">{i + 1}</td>
-                <td className="text-accent strong">{s.code}</td>
-                <td>
-                  <span className="badge badge-accent">{s.files.length}</span>
-                </td>
-                <td className="text-muted text-sm">
+                <td className="muted">{i + 1}</td>
+                <td className="code-cell">{s.code}</td>
+                <td>{s.files.length}</td>
+                <td className="muted small">
                   {s.files
                     .slice(0, 3)
                     .map((f) => f.name)
@@ -254,21 +320,21 @@ export default function SetupStep({ session, onConnected, onScanned, onError, on
   const canProceed = session.connected && session.styles.length > 0;
   return (
     <div>
-      <div className="section-header">
+      <div className="page-head">
         <div>
-          <h1 className="section-title">📁 Connect Dropbox</h1>
-          <p className="section-desc">Connect with an access token, then scan your product image folder.</p>
+          <h1 className="page-title">Connect Dropbox</h1>
+          <p className="page-desc">Two quick steps: connect your account, then pick the folder with your product images.</p>
         </div>
       </div>
-      <div className="narrow">
+      <div className="narrow stack">
         <TokenCard session={session} onConnected={onConnected} />
         <ScanCard key={session.account?.id || "none"} session={session} onScanned={onScanned} onError={onError} />
         {session.styles.length > 0 && <ScanResults styles={session.styles} />}
       </div>
       <div className="nav-row">
-        <div />
+        <span className="muted small">{canProceed ? "Ready when you are." : "Connect and scan a folder to continue."}</span>
         <button type="button" className="btn btn-primary btn-lg" onClick={onNext} disabled={!canProceed}>
-          Next: Select Styles →
+          Next: Select Styles <ArrowRight size={18} />
         </button>
       </div>
     </div>

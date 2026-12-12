@@ -1,41 +1,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, isAuthError } from "./api.js";
+import { clearCatalog, loadCatalog, saveCatalog } from "./catalog.js";
+import LoginPage from "./components/LoginPage.jsx";
+import Alert from "./components/Alert.jsx";
+import { Header, LoadingScreen, Stepper } from "./components/Shell.jsx";
 import SetupStep from "./components/SetupStep.jsx";
 import StylesStep from "./components/StylesStep.jsx";
 
-const STEPS = [
-  { id: 1, label: "Dropbox Setup", icon: "📦" },
-  { id: 2, label: "Link Generator", icon: "🔗" },
-];
-
-function Stepper({ current, canOpen, onNavigate }) {
-  return (
-    <nav className="stepper-bar" aria-label="Steps">
-      {STEPS.map((s, i) => {
-        const done = current > s.id;
-        const enabled = canOpen(s.id);
-        return (
-          <React.Fragment key={s.id}>
-            <button
-              type="button"
-              className={`step-item ${current === s.id ? "active" : ""} ${done ? "done" : ""}`}
-              disabled={!enabled}
-              aria-current={current === s.id ? "step" : undefined}
-              onClick={() => onNavigate(s.id)}
-            >
-              <span className="step-circle">{done ? "✓" : s.icon}</span>
-              <span>{s.label}</span>
-            </button>
-            {i < STEPS.length - 1 && <div className={`step-connector ${done ? "done" : ""}`} />}
-          </React.Fragment>
-        );
-      })}
-    </nav>
-  );
-}
-
-export default function App() {
-  const [session, setSession] = useState(null); // { connected, account, root, styles }
+function Workspace({ user, onSignOut, onAuthLost }) {
+  // session: { connected, account } from the server, plus the catalogue { root, styles } kept in the browser.
+  const [session, setSession] = useState(null);
   const [bootError, setBootError] = useState("");
   const [step, setStep] = useState(1);
   const [selected, setSelected] = useState(() => new Set());
@@ -45,35 +19,52 @@ export default function App() {
     api
       .session()
       .then((s) => {
-        setSession(s);
-        setSelected(new Set(s.styles.map((x) => x.code)));
-        if (s.connected && s.styles.length) setStep(2);
+        const saved = loadCatalog();
+        const keep = saved && (!s.account || saved.accountId === s.account.id);
+        setSession({ ...s, root: keep ? saved.root : null, styles: keep ? saved.styles : [], catalogAccount: keep ? saved.accountId : null });
+        setSelected(new Set(keep ? saved.selected : []));
+        if (s.connected && keep && saved.styles.length) setStep(2);
       })
       .catch((err) => setBootError(err.message));
   }, []);
 
+  // Keep the catalogue for this browser tab (survives reloads, gone when the tab closes).
+  useEffect(() => {
+    if (session) saveCatalog(session, selected);
+  }, [session, selected]);
+
   const updateStyles = useCallback((fn) => setSession((s) => ({ ...s, styles: fn(s.styles) })), []);
 
   // Any call that finds the token invalid/expired sends the user back to Step 1.
+  // The catalogue is kept, so reconnecting the same account picks up where it left off.
   const handleError = useCallback((err) => {
+    if (err?.code === "unauthenticated") {
+      onAuthLost();
+      return err.message;
+    }
     if (isAuthError(err)) {
       setSession((s) => ({ ...s, connected: false }));
       setNotice(err.message);
       setStep(1);
     }
     return err.message;
-  }, []);
+  }, [onAuthLost]);
 
   const onConnected = (s) => {
     setNotice("");
-    // The server drops the catalogue when a different account connects; mirror that in the selection.
-    if (session?.account?.id !== s.account?.id) setSelected(new Set(s.styles.map((x) => x.code)));
-    setSession(s);
+    if (session.catalogAccount && session.catalogAccount !== s.account.id) {
+      // A different Dropbox account: the old catalogue's paths mean nothing here.
+      setSession({ ...s, root: null, styles: [], catalogAccount: null });
+      setSelected(new Set());
+    } else {
+      setSession((prev) => ({ ...prev, ...s }));
+    }
   };
 
   const onDisconnect = async () => {
     try {
-      setSession(await api.disconnect());
+      const s = await api.disconnect();
+      setSession({ ...s, root: null, styles: [], catalogAccount: null });
       setSelected(new Set());
       setStep(1);
     } catch (err) {
@@ -82,47 +73,33 @@ export default function App() {
   };
 
   const onScanned = ({ root, styles }) => {
-    setSession((s) => ({ ...s, root, styles }));
+    setSession((s) => {
+      // Keep links already fetched for files that are still there.
+      const known = new Map(s.styles.flatMap((x) => x.files.map((f) => [f.path, f.url])));
+      const merged = styles.map((x) => ({ ...x, files: x.files.map((f) => ({ ...f, url: known.get(f.path) || null })) }));
+      return { ...s, root, styles: merged, catalogAccount: s.account.id };
+    });
     setSelected(new Set(styles.map((x) => x.code)));
   };
 
-  if (!session) {
-    return (
-      <div className="boot-screen">
-        <div className="boot-logo">🔗 Dropbox Link Generator</div>
-        {bootError ? <div className="alert alert-error">{bootError}</div> : <div className="text-muted">Loading…</div>}
-      </div>
-    );
-  }
+  if (!session) return <LoadingScreen error={bootError} />;
 
   const canOpen = (id) => id === 1 || (session.connected && session.styles.length > 0);
 
   return (
     <div className="app-root">
-      <header className="app-header">
-        <div className="header-logo">
-          <span className="logo-icon">🔗</span>
-          <span className="logo-text">Dropbox Link Generator</span>
-        </div>
-        {session.connected && (
-          <div className="header-right">
-            <span className="account-pill" title={session.account?.email || ""}>
-              ● {session.account?.name}
-            </span>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onDisconnect}>
-              Disconnect
-            </button>
-          </div>
-        )}
-      </header>
-
-      <Stepper current={step} canOpen={canOpen} onNavigate={setStep} />
-
+      <Header
+        account={session.connected ? session.account : null}
+        user={user}
+        onDisconnect={onDisconnect}
+        onSignOut={onSignOut}
+      />
       <main className="app-main">
+        <Stepper current={step} canOpen={canOpen} onNavigate={setStep} />
         {notice && (
-          <div className="alert alert-warn mb-20" role="alert">
+          <Alert type="warn" className="mb-20">
             {notice}
-          </div>
+          </Alert>
         )}
         {step === 1 ? (
           <SetupStep
@@ -145,4 +122,49 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+// Top level: the login gate. The workspace only mounts once signed in.
+export default function App() {
+  const [auth, setAuth] = useState(null); // { authenticated, user }
+  const [bootError, setBootError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    api
+      .authSession()
+      .then(setAuth)
+      .catch((err) => setBootError(err.message));
+  }, []);
+
+  const onSignOut = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Even if the request fails, drop local state; the cookie expires on its own.
+    }
+    clearCatalog();
+    setNotice("");
+    setAuth({ authenticated: false, user: null });
+  };
+
+  // Sign-in expired mid-session. Keep the tab's catalogue so signing back in resumes.
+  const onAuthLost = useCallback(() => {
+    setNotice("Your sign-in has expired. Please sign in again.");
+    setAuth({ authenticated: false, user: null });
+  }, []);
+
+  if (!auth) return <LoadingScreen error={bootError} />;
+  if (!auth.authenticated) {
+    return (
+      <LoginPage
+        notice={notice}
+        onLoggedIn={(a) => {
+          setNotice("");
+          setAuth(a);
+        }}
+      />
+    );
+  }
+  return <Workspace user={auth.user} onSignOut={onSignOut} onAuthLost={onAuthLost} />;
 }

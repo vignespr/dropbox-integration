@@ -3,7 +3,6 @@ const path = require("path");
 const express = require("express");
 const helmet = require("helmet");
 const config = require("./config");
-const { sessionMiddleware } = require("./sessions");
 const { router } = require("./routes");
 
 const CLIENT_DIST = path.join(__dirname, "../../client/dist");
@@ -18,8 +17,8 @@ function createApp() {
       contentSecurityPolicy: {
         directives: {
           "default-src": ["'self'"],
-          "style-src": ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
-          "font-src": ["'self'", "https://fonts.gstatic.com"],
+          "style-src": ["'self'", "'unsafe-inline'"],
+          "font-src": ["'self'"],
           "img-src": ["'self'", "data:", "blob:"],
           "connect-src": ["'self'"],
           "upgrade-insecure-requests": null,
@@ -28,11 +27,12 @@ function createApp() {
     }),
   );
 
-  // The frontend is served from the same origin (Vite proxy in dev, express.static in production),
-  // so no CORS is needed and the sameSite=strict session cookie blocks cross-site requests.
-  app.use("/api", express.json({ limit: "1mb" }), sessionMiddleware, router);
+  // The frontend is served from the same origin (Vite proxy in dev, Vercel's CDN or express.static in
+  // production), so no CORS is needed and the SameSite=Strict session cookie blocks cross-site requests.
+  app.use("/api", express.json({ limit: config.bodyLimit }), router);
 
-  if (fs.existsSync(path.join(CLIENT_DIST, "index.html"))) {
+  // Self-hosted production (`npm start`). On Vercel the CDN serves client/dist instead.
+  if (!process.env.VERCEL && fs.existsSync(path.join(CLIENT_DIST, "index.html"))) {
     app.use(express.static(CLIENT_DIST, { index: false, maxAge: "1h" }));
     app.use((req, res, next) => {
       if (req.method !== "GET") return next();

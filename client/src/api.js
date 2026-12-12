@@ -31,12 +31,13 @@ async function send(method, url, body) {
 }
 
 export const api = {
+  authSession: () => send("GET", "/auth/session"),
+  login: (username, password) => send("POST", "/auth/login", { username, password }),
+  logout: () => send("POST", "/auth/logout", {}),
   session: () => send("GET", "/session"),
   connect: (token) => send("POST", "/token", { token }),
   disconnect: () => send("DELETE", "/token"),
   browse: (path) => send("POST", "/browse", { path }),
-  addStyles: (codes) => send("POST", "/styles", { codes }),
-  setFiles: (code, paths) => send("PUT", `/styles/${encodeURIComponent(code)}/files`, { paths }),
 };
 
 export const thumbnailUrl = (path, size = "w256h256") =>
@@ -87,13 +88,15 @@ export async function stream(url, body, onEvent, signal) {
   throw new ApiError("The connection to the server dropped before finishing. Try again.", "stream_closed");
 }
 
-export async function downloadExport(codes) {
+// styles: [{ code, files: [{ url }] }] in the order to export.
+export async function downloadExport(styles) {
+  const payload = styles.map((s) => ({ code: s.code, links: s.files.map((f) => f.url || "") }));
   let res;
   try {
     res = await fetch("/api/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ codes }),
+      body: JSON.stringify({ styles: payload }),
     });
   } catch {
     throw new ApiError("Can't reach the server. Is it running?", "network");
