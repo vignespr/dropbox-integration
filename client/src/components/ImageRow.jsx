@@ -8,8 +8,9 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { AlertCircle, Check, ChevronLeft, ChevronRight, Copy, GripVertical, Link2, Trash2 } from "lucide-react";
+import { AlertCircle, Check, ChevronLeft, ChevronRight, Copy, GripVertical, Link2, RefreshCw, Trash2 } from "lucide-react";
 import Thumb from "./Thumb.jsx";
+import Checkbox from "./Checkbox.jsx";
 import { copyText } from "../clipboard.js";
 
 function SortableImage({ file, index, count, onMove, onRemove, copied, onCopy }) {
@@ -108,8 +109,27 @@ function SortableImage({ file, index, count, onMove, onRemove, copied, onCopy })
   );
 }
 
-export default function ImageRow({ style, onCommit }) {
+function refreshNote({ added, gone, error }) {
+  if (error) return { type: "error", text: error };
+  const parts = [];
+  if (added) parts.push(`${added} image${added === 1 ? "" : "s"} restored`);
+  if (gone) parts.push(`${gone} no longer in Dropbox`);
+  return { type: "ok", text: parts.length ? parts.join(" · ") : "Already up to date" };
+}
+
+export default function ImageRow({ style, included = true, onToggle, onCommit, onRefresh }) {
   const [copied, setCopied] = useState(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [note, setNote] = useState(null); // { type, text }
+
+  const refresh = async () => {
+    setRefreshing(true);
+    setNote(null);
+    const result = await onRefresh(style);
+    setRefreshing(false);
+    setNote(refreshNote(result));
+    if (!result.error) setTimeout(() => setNote((n) => (n?.type === "ok" ? null : n)), 4000);
+  };
   const files = style.files;
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -136,21 +156,43 @@ export default function ImageRow({ style, onCommit }) {
   const allCopied = allLinks.length > 0 && copied === allLinks.join("\n");
 
   return (
-    <section className="image-row" aria-label={`Style ${style.code}`} data-code={style.code}>
+    <section className={`image-row ${included ? "" : "excluded"}`} aria-label={`Style ${style.code}`} data-code={style.code}>
       <div className="image-row-head">
+        {onToggle && (
+          <Checkbox
+            checked={included}
+            onChange={onToggle}
+            label={`Include ${style.code} in links and export`}
+            className="style-check"
+          />
+        )}
         <div className="grow">
           <div className="image-row-title">{style.code}</div>
           <div className="small muted image-count">
             {files.length} image{files.length === 1 ? "" : "s"}
             {files.length > 0 && ` · ${allLinks.length} with links`}
+            {!included && <span> · not selected</span>}
+            {note && <span className={`refresh-note ${note.type}`}> · {note.text}</span>}
           </div>
         </div>
-        {allLinks.length > 0 && (
+        {included && onRefresh && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm refresh-btn"
+            onClick={refresh}
+            disabled={refreshing}
+            title="Reload this style's images from Dropbox. Brings back removed images and keeps your order."
+          >
+            <RefreshCw size={15} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
+        {included && allLinks.length > 0 && (
           <button type="button" className={`btn btn-sm ${allCopied ? "btn-success" : "btn-secondary"}`} onClick={() => copy(allLinks.join("\n"))}>
             {allCopied ? <Check size={15} /> : <Copy size={15} />} {allCopied ? "Copied" : "Copy All Links"}
           </button>
         )}
       </div>
+      {included && (
       <div className="image-row-body">
         {files.length === 0 ? (
           <div className="image-row-empty">No images. This style will be exported with empty link columns.</div>
@@ -173,6 +215,7 @@ export default function ImageRow({ style, onCommit }) {
           </DndContext>
         )}
       </div>
+      )}
     </section>
   );
 }

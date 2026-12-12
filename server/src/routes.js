@@ -24,8 +24,11 @@ function describeError(err) {
   if (err instanceof HttpError) return { status: err.status, code: err.code, error: err.message };
   if (err instanceof ConfigError) return { status: 503, code: "server_config", error: err.message };
   if (err instanceof dbx.DropboxError) {
-    if (err.tag === "missing_scope") {
-      const scope = err.body?.error?.required_scope;
+    // Dropbox reports a missing permission either as JSON (401, tag missing_scope) or, on some
+    // endpoints such as get_thumbnail_v2, as plain text (400): "...does not have the required scope 'x'".
+    const scope =
+      err.tag === "missing_scope" ? err.body?.error?.required_scope : /required scope '([^']+)'/.exec(err.message)?.[1];
+    if (scope) {
       return {
         status: 403,
         code: "missing_scope",
@@ -94,6 +97,14 @@ function stringArray(value, field, max) {
 }
 
 const isDropboxFilePath = (p) => typeof p === "string" && p.startsWith("/") && p.length <= 1024;
+
+// The image files directly inside one style folder, in natural name order.
+async function listStyleImages(token, folderPath, opts) {
+  return (await dbx.listFolder(token, folderPath, opts))
+    .filter((e) => e[".tag"] === "file" && IMAGE_EXT.test(e.name))
+    .sort((a, b) => naturalSort(a.name, b.name))
+    .map((e) => ({ name: e.name, path: e.path_lower }));
+}
 
 const router = express.Router();
 // Inside the router so their errors reach the JSON error handler below.
@@ -181,46 +192,119 @@ router.post("/browse", requireToken, async (req, res) => {
   res.json({ path, folders });
 });
 
-// Step 1: scan. Each subfolder is a style code; its image files are the style's images.
+// Step 1: scan one or more folders. Each subfolder is a style code; its image files are the style's
+// images. A style code found in several folders is merged into one style (images in folder order).
+const MAX_ROOTS = 20;
+
+function folderList(body, field, singular) {
+  const raw = Array.isArray(body?.[field]) ? body[field] : body?.[singular] != null ? [body[singular]] : null;
+  if (!raw || raw.length === 0) throw new HttpError(400, "Choose at least one folder.", "bad_request");
+  if (raw.length > MAX_ROOTS) throw new HttpError(413, `Choose at most ${MAX_ROOTS} folders at a time.`, "too_large");
+  if (!raw.every((p) => typeof p === "string" && p.length <= 1024)) {
+    throw new HttpError(400, "Folder paths must be text.", "bad_request");
+  }
+  // Same folder twice (in any letter case) counts once.
+  const seen = new Map();
+  for (const p of raw.map(dbx.normalizePath)) if (!seen.has(p.toLowerCase())) seen.set(p.toLowerCase(), p);
+  return [...seen.values()];
+}
+
 router.post("/scan", requireToken, async (req, res) => {
   const token = req.session.token;
-  const root = dbx.normalizePath(req.body?.path);
+  const roots = folderList(req.body, "paths", "path");
 
-  // List the top level before opening the stream, so a dead token or bad path is an
+  // List every top level before opening the stream, so a dead token or bad path is an
   // ordinary JSON error (and an expired token's cookie can still be cleared).
-  const folders = (await dbx.listFolder(token, root))
-    .filter((e) => e[".tag"] === "folder")
-    .sort((a, b) => naturalSort(a.name, b.name));
-  if (folders.length === 0) {
-    throw new HttpError(422, "No subfolders (style codes) found in this folder.", "empty_folder");
+  const subfolders = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = await dbx.listFolder(token, root);
+    } catch (err) {
+      // Name the folder when one of several doesn't exist; anything else is reported as usual.
+      if (describeError(err).code === "not_found") {
+        throw new HttpError(404, `The folder "${root || "/"}" doesn't exist in Dropbox.`, "not_found");
+      }
+      throw err;
+    }
+    for (const e of entries.filter((x) => x[".tag"] === "folder").sort((a, b) => naturalSort(a.name, b.name))) {
+      subfolders.push(e);
+    }
+  }
+  if (subfolders.length === 0) {
+    throw new HttpError(
+      422,
+      roots.length === 1 ? "No subfolders (style codes) found in this folder." : "No subfolders (style codes) found in these folders.",
+      "empty_folder",
+    );
   }
 
   const stream = openStream(res);
-  stream.send("start", { total: folders.length });
-  const found = new Array(folders.length);
+  const total = subfolders.length;
+  stream.send("start", { total });
+  const found = new Array(total);
   let done = 0;
   try {
     await runPool(
-      folders,
+      subfolders,
       config.scanConcurrency,
       async (folder, i) => {
-        const files = (await dbx.listFolder(token, folder.path_lower, { signal: stream.signal }))
-          .filter((e) => e[".tag"] === "file" && IMAGE_EXT.test(e.name))
-          .sort((a, b) => naturalSort(a.name, b.name))
-          .map((e) => ({ name: e.name, path: e.path_lower }));
-        found[i] = { code: folder.name, files };
-        stream.send("progress", { done: ++done, total: folders.length, code: folder.name, imageCount: files.length });
+        const files = await listStyleImages(token, folder.path_lower, { signal: stream.signal });
+        // path_display keeps the folder's real capitalisation for the "From" column; Dropbox paths are case-insensitive.
+        found[i] = { code: folder.name, folder: folder.path_display, files };
+        stream.send("progress", { done: ++done, total, code: folder.name, imageCount: files.length });
       },
       { signal: stream.signal },
     );
     if (stream.signal.aborted) return;
-    const styles = found.filter((s) => s.files.length > 0);
-    stream.send("done", { root: root || "/", styles, emptyFolders: folders.length - styles.length });
+
+    // Merge style codes that appear in more than one folder (Dropbox names are case-insensitive).
+    const byCode = new Map();
+    let merged = 0;
+    for (const s of found) {
+      if (s.files.length === 0) continue;
+      const key = s.code.toLowerCase();
+      const existing = byCode.get(key);
+      if (!existing) {
+        byCode.set(key, { code: s.code, folders: [s.folder], files: s.files });
+      } else {
+        if (existing.folders.length === 1) merged++;
+        existing.folders.push(s.folder);
+        const have = new Set(existing.files.map((f) => f.path));
+        existing.files.push(...s.files.filter((f) => !have.has(f.path)));
+      }
+    }
+    const styles = [...byCode.values()];
+    const withImages = found.filter((s) => s.files.length > 0).length;
+    stream.send("done", {
+      roots: roots.map((r) => r || "/"),
+      root: roots[0] || "/", // older clients
+      styles,
+      emptyFolders: total - withImages,
+      merged,
+    });
   } catch (err) {
     if (!stream.signal.aborted) stream.send("error", describeError(err));
   } finally {
     stream.end();
   }
+});
+
+// Step 2: re-read a style's folder(s) (brings back removed images, picks up added or deleted files).
+router.post("/styles/refresh", requireToken, async (req, res) => {
+  const folders = folderList(req.body, "folders", "folder").filter(Boolean);
+  if (folders.length === 0) throw new HttpError(400, "Which style folder should be refreshed?", "bad_request");
+  const files = [];
+  const have = new Set();
+  for (const folder of folders) {
+    for (const f of await listStyleImages(req.session.token, folder)) {
+      if (!have.has(f.path)) {
+        have.add(f.path);
+        files.push(f);
+      }
+    }
+  }
+  res.json({ folders, folder: folders[0], files });
 });
 
 // Step 2: create or reuse a public share link for each posted file path, streaming results.
@@ -273,11 +357,14 @@ router.get("/thumbnail", requireToken, async (req, res) => {
     res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=3600" }).send(image);
   } catch (err) {
     const { status, code, error } = describeError(err);
+    // Log the reason (not the path or token) so a failing preview can be diagnosed from the logs.
+    console.warn(`[thumbnail] failed: ${code} (Dropbox ${err.status ?? "?"}): ${err.message}`);
     if (status === 401) {
       endSession(req, res);
       return res.status(401).json({ code, error });
     }
-    res.status(404).json({ code, error });
+    // A missing permission affects every preview, so say so (403); other failures are per-file (404).
+    res.status(code === "missing_scope" ? 403 : 404).json({ code, error });
   }
 });
 

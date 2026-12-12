@@ -38,6 +38,7 @@ export const api = {
   connect: (token) => send("POST", "/token", { token }),
   disconnect: () => send("DELETE", "/token"),
   browse: (path) => send("POST", "/browse", { path }),
+  refreshStyle: (folders) => send("POST", "/styles/refresh", { folders }),
 };
 
 export const thumbnailUrl = (path, size = "w256h256") =>

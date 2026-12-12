@@ -14,9 +14,17 @@ The stack is a Node.js + Express backend (`server/`) and a React + Vite frontend
 ## Requirements
 
 - Node.js 22 (`.nvmrc` pins it: run `nvm use`).
-- A Dropbox app from the [App Console](https://www.dropbox.com/developers/apps) with these permissions:
-  `account_info.read`, `files.metadata.read`, `files.content.read` (for thumbnails), `sharing.read` and `sharing.write`.
-  After changing permissions, generate a **new** token, because old tokens keep their old scopes.
+- A Dropbox app from the [App Console](https://www.dropbox.com/developers/apps) with **only** these permissions:
+  | Permission | Used for | Dropbox endpoint |
+  | --- | --- | --- |
+  | `account_info.read` | Showing the connected account | `users/get_current_account` |
+  | `files.metadata.read` | Listing folders and images | `files/list_folder`, `files/list_folder/continue` |
+  | `files.content.read` | Image previews | `files/get_thumbnail_v2` |
+  | `sharing.read` | Reusing existing links | `sharing/list_shared_links` |
+  | `sharing.write` | Creating public links | `sharing/create_shared_link_with_settings` |
+
+  The app never edits, moves or deletes files, so leave every other permission (such as `files.content.write`)
+  unticked. After changing permissions, generate a **new** token, because old tokens keep their old scopes.
 
 ## Run it locally
 

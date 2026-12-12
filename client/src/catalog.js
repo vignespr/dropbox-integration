@@ -5,7 +5,9 @@ const KEY = "dbx-catalog-v1";
 export function loadCatalog() {
   try {
     const saved = JSON.parse(sessionStorage.getItem(KEY));
-    return saved && Array.isArray(saved.styles) ? saved : null;
+    if (!saved || !Array.isArray(saved.styles)) return null;
+    // Catalogues saved before multi-folder scans had a single "root".
+    return { ...saved, roots: saved.roots || (saved.root ? [saved.root] : []) };
   } catch {
     return null;
   }
@@ -19,7 +21,7 @@ export function saveCatalog(session, selected) {
     }
     sessionStorage.setItem(
       KEY,
-      JSON.stringify({ accountId: session.catalogAccount, root: session.root, styles: session.styles, selected: [...selected] }),
+      JSON.stringify({ accountId: session.catalogAccount, roots: session.roots, styles: session.styles, selected: [...selected] }),
     );
   } catch {
     // Storage full or unavailable: the app still works, a reload just loses the catalogue.

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, isAuthError } from "./api.js";
 import { clearCatalog, loadCatalog, saveCatalog } from "./catalog.js";
+import { describeThumbIssue, resetThumbIssue, useThumbIssue } from "./thumbIssues.js";
 import LoginPage from "./components/LoginPage.jsx";
 import Alert from "./components/Alert.jsx";
 import { Header, LoadingScreen, Stepper } from "./components/Shell.jsx";
@@ -21,7 +22,7 @@ function Workspace({ user, onSignOut, onAuthLost }) {
       .then((s) => {
         const saved = loadCatalog();
         const keep = saved && (!s.account || saved.accountId === s.account.id);
-        setSession({ ...s, root: keep ? saved.root : null, styles: keep ? saved.styles : [], catalogAccount: keep ? saved.accountId : null });
+        setSession({ ...s, roots: keep ? saved.roots : [], styles: keep ? saved.styles : [], catalogAccount: keep ? saved.accountId : null });
         setSelected(new Set(keep ? saved.selected : []));
         if (s.connected && keep && saved.styles.length) setStep(2);
       })
@@ -50,11 +51,22 @@ function Workspace({ user, onSignOut, onAuthLost }) {
     return err.message;
   }, [onAuthLost]);
 
+  // A failed preview can reveal a problem that affects the whole app.
+  const thumbIssue = useThumbIssue();
+  useEffect(() => {
+    if (thumbIssue && !thumbIssue.generic && thumbIssue.code !== "missing_scope") {
+      // Expired token or signed out: same handling as any other request that finds it.
+      handleError({ code: thumbIssue.code, message: thumbIssue.message });
+      resetThumbIssue();
+    }
+  }, [thumbIssue, handleError]);
+
   const onConnected = (s) => {
+    resetThumbIssue();
     setNotice("");
     if (session.catalogAccount && session.catalogAccount !== s.account.id) {
       // A different Dropbox account: the old catalogue's paths mean nothing here.
-      setSession({ ...s, root: null, styles: [], catalogAccount: null });
+      setSession({ ...s, roots: [], styles: [], catalogAccount: null });
       setSelected(new Set());
     } else {
       setSession((prev) => ({ ...prev, ...s }));
@@ -64,7 +76,7 @@ function Workspace({ user, onSignOut, onAuthLost }) {
   const onDisconnect = async () => {
     try {
       const s = await api.disconnect();
-      setSession({ ...s, root: null, styles: [], catalogAccount: null });
+      setSession({ ...s, roots: [], styles: [], catalogAccount: null });
       setSelected(new Set());
       setStep(1);
     } catch (err) {
@@ -72,12 +84,12 @@ function Workspace({ user, onSignOut, onAuthLost }) {
     }
   };
 
-  const onScanned = ({ root, styles }) => {
+  const onScanned = ({ roots, styles }) => {
     setSession((s) => {
       // Keep links already fetched for files that are still there.
       const known = new Map(s.styles.flatMap((x) => x.files.map((f) => [f.path, f.url])));
       const merged = styles.map((x) => ({ ...x, files: x.files.map((f) => ({ ...f, url: known.get(f.path) || null })) }));
-      return { ...s, root, styles: merged, catalogAccount: s.account.id };
+      return { ...s, roots, styles: merged, catalogAccount: s.account.id };
     });
     setSelected(new Set(styles.map((x) => x.code)));
   };
@@ -101,6 +113,11 @@ function Workspace({ user, onSignOut, onAuthLost }) {
             {notice}
           </Alert>
         )}
+        {thumbIssue && (thumbIssue.code === "missing_scope" || thumbIssue.generic) && (
+          <Alert type="warn" className="mb-20 thumb-issue">
+            {describeThumbIssue(thumbIssue)}
+          </Alert>
+        )}
         {step === 1 ? (
           <SetupStep
             session={session}
@@ -112,6 +129,7 @@ function Workspace({ user, onSignOut, onAuthLost }) {
         ) : (
           <StylesStep
             styles={session.styles}
+            roots={session.roots}
             updateStyles={updateStyles}
             selected={selected}
             setSelected={setSelected}

@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, CheckCircle2, Download, FileSpreadsheet, Images, Link2, ListChecks, Loader2, Search, SquareCheck, X } from "lucide-react";
-import { downloadExport, stream } from "../api.js";
+import { api, downloadExport, stream } from "../api.js";
 import StyleCard from "./StyleCard.jsx";
 import ImageRow from "./ImageRow.jsx";
 import ManualAdd from "./ManualAdd.jsx";
 import ProgressBar from "./ProgressBar.jsx";
+import Checkbox from "./Checkbox.jsx";
 import Alert from "./Alert.jsx";
 
 // Case- and accent-insensitive, so "uni" finds "Ünïcode".
@@ -159,7 +160,17 @@ function ExportCard({ selectedCount, totalCount, onExport }) {
   );
 }
 
-function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
+// A style's Dropbox folder(s): remembered since the scan (several when a code was in more than
+// one scanned folder), or for older catalogues worked out from the single scanned folder.
+// Manually added styles have none.
+const styleFolders = (style, roots) => {
+  if (style.manual) return null;
+  if (style.folders?.length) return style.folders;
+  if (style.folder) return [style.folder];
+  return roots?.length === 1 ? [`${roots[0] === "/" ? "" : roots[0]}/${style.code}`] : null;
+};
+
+function LinksView({ styles, roots, selected, setSelected, updateStyles, onError }) {
   const shown = useMemo(() => styles.filter((s) => selected.has(s.code)), [styles, selected]);
   const { total, linked, failed } = countFiles(shown);
   const [progress, setProgress] = useState(null); // { done, total }
@@ -214,6 +225,30 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
   // Reorder / remove is local: the catalogue lives in the browser and the export uses this order.
   const onCommit = (code, files) => updateStyles((all) => all.map((s) => (s.code === code ? { ...s, files } : s)));
 
+  // Re-read one style folder. Images still there keep their current order and links; images
+  // that came back (or are new in Dropbox) go at the end; images deleted in Dropbox drop out.
+  const onRefresh = async (style) => {
+    const folders = styleFolders(style, roots);
+    try {
+      const { files: fresh } = await api.refreshStyle(folders);
+      const freshPaths = new Set(fresh.map((f) => f.path));
+      const kept = style.files.filter((f) => freshPaths.has(f.path));
+      const keptPaths = new Set(kept.map((f) => f.path));
+      const added = fresh.filter((f) => !keptPaths.has(f.path)).map((f) => ({ ...f, url: null }));
+      updateStyles((all) =>
+        all.map((s) => {
+          if (s.code !== style.code) return s;
+          // Re-merge against the latest state, in case links arrived meanwhile.
+          const latest = new Map(s.files.map((f) => [f.path, f]));
+          return { ...s, folders, files: [...kept.map((f) => latest.get(f.path) || f), ...added] };
+        }),
+      );
+      return { added: added.length, gone: style.files.length - kept.length };
+    } catch (err) {
+      return { error: onError(err) };
+    }
+  };
+
   const onExport = async (scope) => {
     try {
       await downloadExport(scope === "all" ? styles : styles.filter((s) => selected.has(s.code)));
@@ -226,17 +261,15 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
   const fetching = progress !== null;
   const missing = total - linked;
 
-  if (shown.length === 0) {
-    return (
-      <div className="card empty">
-        <ListChecks size={28} />
-        No styles selected yet.
-        <button type="button" className="btn btn-primary btn-sm" onClick={onPickStyles}>
-          Choose styles
-        </button>
-      </div>
-    );
-  }
+  const none = shown.length === 0;
+  const allChecked = selected.size === 0 || none ? false : styles.every((s) => selected.has(s.code)) ? true : "mixed";
+  const setAll = (on) => setSelected(on ? new Set(styles.map((s) => s.code)) : new Set());
+  const toggleStyle = (code, on) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      on ? next.add(code) : next.delete(code);
+      return next;
+    });
 
   return (
     <div className="stack">
@@ -248,8 +281,9 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
               <h2 className="card-title">Public share links</h2>
             </div>
             <p className="card-desc mt-8">
-              Creates a public Dropbox link for every image in the {shown.length} selected style
-              {shown.length === 1 ? "" : "s"}, reusing links that already exist.
+              {none
+                ? "No styles are ticked. Tick the styles below whose links you want."
+                : `Creates a public Dropbox link for every image in the ${shown.length} selected style${shown.length === 1 ? "" : "s"}, reusing links that already exist.`}
             </p>
             {fetching ? (
               <div className="mt-16">
@@ -285,6 +319,10 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
             <button type="button" className="btn btn-secondary btn-lg" onClick={() => abortRef.current?.abort()}>
               Stop
             </button>
+          ) : none ? (
+            <button type="button" className="btn btn-primary btn-lg" disabled>
+              <Link2 size={18} /> Fetch Image Links
+            </button>
           ) : missing === 0 ? (
             <span className="btn btn-success btn-lg" role="status" style={{ cursor: "default" }}>
               <CheckCircle2 size={18} /> All Links Fetched
@@ -306,9 +344,25 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
           <h2 className="card-title grow">Images per style</h2>
           <span className="small muted">Drag an image (or use the arrows) to change its position in the export.</span>
         </div>
+        <div className="select-all-bar">
+          <Checkbox checked={allChecked} onChange={setAll} className="select-all">
+            <span className="strong">Select all</span>
+          </Checkbox>
+          <span className="small muted">
+            {shown.length} of {styles.length} style{styles.length === 1 ? "" : "s"} selected · unticked styles are left out of
+            links and export
+          </span>
+        </div>
         <div className="style-rows">
-          {shown.map((s) => (
-            <ImageRow key={s.code} style={s} onCommit={onCommit} />
+          {styles.map((s) => (
+            <ImageRow
+              key={s.code}
+              style={s}
+              included={selected.has(s.code)}
+              onToggle={(on) => toggleStyle(s.code, on)}
+              onCommit={onCommit}
+              onRefresh={styleFolders(s, roots) ? onRefresh : null}
+            />
           ))}
         </div>
       </div>
@@ -316,7 +370,7 @@ function LinksView({ styles, selected, updateStyles, onError, onPickStyles }) {
   );
 }
 
-export default function StylesStep({ styles, updateStyles, selected, setSelected, onError, onBack }) {
+export default function StylesStep({ styles, roots, updateStyles, selected, setSelected, onError, onBack }) {
   const [view, setView] = useState("select");
 
   const onAdd = (codes) => {
@@ -359,7 +413,7 @@ export default function StylesStep({ styles, updateStyles, selected, setSelected
       {view === "select" ? (
         <SelectView styles={styles} selected={selected} setSelected={setSelected} onAdd={onAdd} />
       ) : (
-        <LinksView styles={styles} selected={selected} updateStyles={updateStyles} onError={onError} onPickStyles={() => setView("select")} />
+        <LinksView styles={styles} roots={roots} selected={selected} setSelected={setSelected} updateStyles={updateStyles} onError={onError} />
       )}
 
       <div className="nav-row">

@@ -3,6 +3,10 @@ const express = require("express");
 
 const ACCOUNTS = {
   good: { account_id: "dbid:1", name: { display_name: "Test User" }, email: "test@example.com" },
+  // Valid account, but its app lacks files.content.read, so thumbnails are refused.
+  nothumbs: { account_id: "dbid:1", name: { display_name: "Test User" }, email: "test@example.com" },
+  // Same, but refused the way Dropbox really answers get_thumbnail_v2: plain-text HTTP 400.
+  nothumbs400: { account_id: "dbid:1", name: { display_name: "Test User" }, email: "test@example.com" },
   other: { account_id: "dbid:2", name: { display_name: "Other User" }, email: "other@example.com" },
 };
 
@@ -33,7 +37,13 @@ function createFakeDropbox() {
       "/products/style2": [["file", "x.webp"]],
       "/products/empty": [["file", "readme.txt"]],
       "/products/ünïcode": [["file", "café.jpg"]],
-      "": [["folder", "Products"]],
+      "": [["folder", "Products"], ["folder", "More"]],
+      "/more": [
+        ["folder", "style2"],
+        ["folder", "NEW1"],
+      ],
+      "/more/style2": [["file", "y.png"]],
+      "/more/new1": [["file", "n.jpg"]],
     },
   };
 
@@ -128,6 +138,20 @@ function createFakeDropbox() {
   });
 
   app.post("/2/files/get_thumbnail_v2", (req, res) => {
+    if (req.headers.authorization === "Bearer nothumbs400") {
+      return res
+        .status(400)
+        .type("text/plain")
+        .send(
+          `Error in call to API function "files/get_thumbnail_v2": Your app (ID: 1) is not permitted to access this endpoint because it does not have the required scope 'files.content.read'. The owner of the app can enable the scope for the app using the Permissions tab on the App Console.`,
+        );
+    }
+    if (req.headers.authorization === "Bearer nothumbs") {
+      return res.status(401).json({
+        error_summary: "missing_scope/..",
+        error: { ".tag": "missing_scope", required_scope: "files.content.read" },
+      });
+    }
     const arg = JSON.parse(req.headers["dropbox-api-arg"]);
     state.lastThumbnailArg = req.headers["dropbox-api-arg"];
     res.type("application/octet-stream").send(Buffer.from(`JPEG:${arg.resource.path}:${arg.size[".tag"]}`));

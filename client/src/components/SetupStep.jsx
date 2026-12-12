@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronRight, CircleHelp, Cloud, Eye, EyeOff, FolderOpen, Loader2, ScanSearch } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, CircleHelp, Cloud, Eye, EyeOff, Folder, FolderOpen, Loader2, Plus, ScanSearch, X } from "lucide-react";
 import { api, stream } from "../api.js";
 import FolderBrowser from "./FolderBrowser.jsx";
 import ProgressBar from "./ProgressBar.jsx";
@@ -84,9 +84,25 @@ function TokenCard({ session, onConnected }) {
                 and select your app (or create one).
               </li>
               <li>
-                On the <strong>Permissions</strong> tab, tick <code>files.metadata.read</code>,{" "}
-                <code>files.content.read</code>, <code>sharing.read</code> and <code>sharing.write</code>, then{" "}
-                <strong>Submit</strong>.
+                On the <strong>Permissions</strong> tab, tick only these five, then click <strong>Submit</strong>:
+                <ul className="scope-list">
+                  <li>
+                    <code>account_info.read</code> shows which account is connected
+                  </li>
+                  <li>
+                    <code>files.metadata.read</code> lists your folders and images
+                  </li>
+                  <li>
+                    <code>files.content.read</code> shows image previews
+                  </li>
+                  <li>
+                    <code>sharing.read</code> reuses links that already exist
+                  </li>
+                  <li>
+                    <code>sharing.write</code> creates the public links
+                  </li>
+                </ul>
+                Leave every other permission unticked. This app never edits, moves or deletes your files.
               </li>
               <li>
                 On the <strong>Settings</strong> tab, click <strong>Generate</strong> under “Generated access token” and
@@ -146,11 +162,14 @@ function TokenCard({ session, onConnected }) {
   );
 }
 
+const displayPath = (p) => p || "/";
+
 function ScanCard({ session, onScanned, onError }) {
-  const [folder, setFolder] = useState(session.root || "");
+  const [folders, setFolders] = useState(() => session.roots || []);
+  const [typed, setTyped] = useState("");
   const [browsing, setBrowsing] = useState(false);
   const [progress, setProgress] = useState(null); // { done, total, code }
-  const [result, setResult] = useState(null); // { count, emptyFolders }
+  const [result, setResult] = useState(null); // { count, folders, emptyFolders, merged }
   const [error, setError] = useState("");
   const abortRef = useRef(null);
 
@@ -161,15 +180,46 @@ function ScanCard({ session, onScanned, onError }) {
     if (!session.connected) setBrowsing(false);
   }, [session.connected]);
 
-  const scan = async (e) => {
-    e.preventDefault();
-    const path = folder.trim();
-    if (LOCAL_PATH.test(path)) {
+  // Add folders to the list (ignoring ones already there, in any letter case). Returns false if invalid.
+  const addFolders = (paths) => {
+    const cleaned = paths.map((p) => p.trim()).filter((p) => p !== "" || paths.length === 1);
+    const local = cleaned.find((p) => LOCAL_PATH.test(p));
+    if (local) {
       setError(
         "That looks like a path on this computer. Use the Dropbox path instead, for example /Products/Season2025. Browse helps you find it.",
       );
-      return;
+      return false;
     }
+    setError("");
+    setFolders((prev) => {
+      const have = new Set(prev.map((p) => displayPath(p).toLowerCase()));
+      const next = [...prev];
+      for (const p of cleaned.map((x) => (x === "" || x.startsWith("/") ? x : "/" + x))) {
+        const key = displayPath(p).toLowerCase();
+        if (!have.has(key)) {
+          have.add(key);
+          next.push(displayPath(p));
+        }
+      }
+      return next;
+    });
+    return true;
+  };
+
+  const addTyped = () => {
+    if (typed.trim() && addFolders([typed])) setTyped("");
+  };
+
+  const scan = async (e) => {
+    e.preventDefault();
+    // A path typed but not yet added is included, so nothing is silently left out.
+    let paths = folders;
+    if (typed.trim()) {
+      if (!addFolders([typed])) return;
+      paths = [...folders, typed.trim()];
+      setTyped("");
+    }
+    if (!paths.length) return;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setError("");
@@ -178,7 +228,7 @@ function ScanCard({ session, onScanned, onError }) {
     try {
       const done = await stream(
         "/scan",
-        { path },
+        { paths },
         (event, data) => {
           if (event === "start") setProgress({ done: 0, total: data.total });
           if (event === "progress") setProgress(data);
@@ -186,7 +236,8 @@ function ScanCard({ session, onScanned, onError }) {
         ctrl.signal,
       );
       onScanned(done);
-      setResult({ count: done.styles.length, emptyFolders: done.emptyFolders });
+      setFolders(done.roots);
+      setResult({ count: done.styles.length, folders: done.roots.length, emptyFolders: done.emptyFolders, merged: done.merged || 0 });
     } catch (err) {
       if (!ctrl.signal.aborted) setError(onError(err));
     }
@@ -195,14 +246,15 @@ function ScanCard({ session, onScanned, onError }) {
 
   const scanning = progress !== null;
   const disabled = !session.connected;
+  const count = folders.length + (typed.trim() ? 1 : 0);
 
   return (
     <section className="card">
       <CardHead
         num={2}
         done={session.styles.length > 0}
-        title="Choose your product folder"
-        desc="Pick the folder that has one subfolder per style code. Each subfolder name becomes a style code, and its images are collected."
+        title="Choose your product folders"
+        desc="Add one or more folders that each hold one subfolder per style code. Each subfolder name becomes a style code, and its images are collected."
       />
       {disabled && (
         <Alert type="info" className="mb-16">
@@ -210,23 +262,55 @@ function ScanCard({ session, onScanned, onError }) {
         </Alert>
       )}
       <form onSubmit={scan}>
+        {folders.length > 0 && (
+          <ul className="folder-chips" aria-label="Folders to scan">
+            {folders.map((f) => (
+              <li key={f.toLowerCase()} className="folder-chip">
+                <Folder size={17} fill="#dbeafe" color="#3b82f6" />
+                <span className="mono truncate grow" title={f}>
+                  {f}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
+                  disabled={scanning}
+                  aria-label={`Remove ${f}`}
+                  title="Remove from the list"
+                >
+                  <X size={15} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="field">
-          <label htmlFor="folder">Dropbox folder</label>
+          <label htmlFor="folder">{folders.length ? "Add another folder" : "Dropbox folder"}</label>
           <div className="input-row">
             <input
               id="folder"
               className="input mono"
               placeholder="/Products/Season2025"
-              value={folder}
-              onChange={(e) => setFolder(e.target.value)}
+              value={typed}
+              onChange={(e) => setTyped(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && typed.trim()) {
+                  e.preventDefault();
+                  addTyped();
+                }
+              }}
               disabled={disabled || scanning}
             />
+            <button type="button" className="btn btn-secondary" onClick={addTyped} disabled={disabled || scanning || !typed.trim()}>
+              <Plus size={17} /> Add
+            </button>
             <button type="button" className="btn btn-secondary" onClick={() => setBrowsing(true)} disabled={disabled || scanning}>
               <FolderOpen size={17} /> Browse
             </button>
           </div>
           <p className="field-hint">
-            Example layout: <code>/Products/Season2025/STYLE001/front.jpg</code>
+            Example layout: <code>/Products/Season2025/STYLE001/front.jpg</code>. In Browse you can tick several folders at
+            once. A style code found in more than one folder is combined into one style.
           </p>
         </div>
         {scanning ? (
@@ -235,7 +319,7 @@ function ScanCard({ session, onScanned, onError }) {
               <ProgressBar
                 done={progress.done}
                 total={progress.total}
-                label={progress.total ? `${progress.done} of ${progress.total} folders` : "Looking for style folders…"}
+                label={progress.total ? `${progress.done} of ${progress.total} style folders` : "Looking for style folders…"}
               />
             </div>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => abortRef.current?.abort()}>
@@ -243,8 +327,8 @@ function ScanCard({ session, onScanned, onError }) {
             </button>
           </div>
         ) : (
-          <button type="submit" className="btn btn-primary" disabled={disabled || !folder.trim()}>
-            <ScanSearch size={17} /> Scan Folder
+          <button type="submit" className="btn btn-primary scan-btn" disabled={disabled || count === 0}>
+            <ScanSearch size={17} /> {count > 1 ? `Scan ${count} Folders` : "Scan Folder"}
           </button>
         )}
       </form>
@@ -255,18 +339,21 @@ function ScanCard({ session, onScanned, onError }) {
       )}
       {result && (
         <Alert type="success" className="mt-16">
-          Found <strong>{result.count}</strong> style code{result.count === 1 ? "" : "s"} with images.
+          Found <strong>{result.count}</strong> style code{result.count === 1 ? "" : "s"} with images
+          {result.folders > 1 && ` across ${result.folders} folders`}.
+          {result.merged > 0 &&
+            ` ${result.merged} code${result.merged === 1 ? " was" : "s were"} in more than one folder and ${result.merged === 1 ? "was" : "were"} combined.`}
           {result.emptyFolders > 0 &&
             ` ${result.emptyFolders} subfolder${result.emptyFolders === 1 ? " has" : "s have"} no images and ${result.emptyFolders === 1 ? "was" : "were"} skipped.`}
         </Alert>
       )}
       {browsing && (
         <FolderBrowser
-          initialPath={folder.trim().startsWith("/") ? folder.trim() : ""}
+          initialPath={typed.trim().startsWith("/") ? typed.trim() : ""}
           onError={onError}
           onClose={() => setBrowsing(false)}
-          onSelect={(path) => {
-            setFolder(path || "/");
+          onSelect={(paths) => {
+            addFolders(paths);
             setBrowsing(false);
           }}
         />
@@ -275,8 +362,12 @@ function ScanCard({ session, onScanned, onError }) {
   );
 }
 
+const parentName = (p) => p.split("/").slice(0, -1).pop() || "/";
+
 function ScanResults({ styles }) {
   const images = styles.reduce((n, s) => n + s.files.length, 0);
+  const sources = new Set(styles.flatMap((s) => (s.folders || []).map(parentName)));
+  const showFrom = sources.size > 1;
   return (
     <section className="card">
       <div className="row wrap mb-16">
@@ -290,6 +381,7 @@ function ScanResults({ styles }) {
             <tr>
               <th style={{ width: 56 }}>#</th>
               <th>Style code</th>
+              {showFrom && <th>From</th>}
               <th style={{ width: 90 }}>Images</th>
               <th>Files</th>
             </tr>
@@ -299,6 +391,7 @@ function ScanResults({ styles }) {
               <tr key={s.code}>
                 <td className="muted">{i + 1}</td>
                 <td className="code-cell">{s.code}</td>
+                {showFrom && <td className="muted small">{[...new Set((s.folders || []).map(parentName))].join(", ")}</td>}
                 <td>{s.files.length}</td>
                 <td className="muted small">
                   {s.files
@@ -323,7 +416,7 @@ export default function SetupStep({ session, onConnected, onScanned, onError, on
       <div className="page-head">
         <div>
           <h1 className="page-title">Connect Dropbox</h1>
-          <p className="page-desc">Two quick steps: connect your account, then pick the folder with your product images.</p>
+          <p className="page-desc">Two quick steps: connect your account, then pick the folders with your product images.</p>
         </div>
       </div>
       <div className="narrow stack">

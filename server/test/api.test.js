@@ -212,7 +212,7 @@ test("scan follows pagination, keeps only images, sorts naturally and skips empt
   assert.equal(events.filter((e) => e.event === "progress").length, 4);
   const done = events.at(-1);
   assert.equal(done.event, "done");
-  assert.equal(done.data.root, "/Products");
+  assert.deepEqual(done.data.roots, ["/Products"]);
   assert.equal(done.data.emptyFolders, 1);
   assert.deepEqual(
     done.data.styles.map((s) => s.code),
@@ -224,6 +224,8 @@ test("scan follows pagination, keeps only images, sorts naturally and skips empt
     ["2.png", "10.png", "a.JPG", "b.jpg"],
   );
   assert.equal(style10.files[2].path, "/products/style10/a.jpg");
+  assert.deepEqual(style10.folders, ["/Products/STYLE10"], "each style remembers its folder(s) for Refresh");
+  assert.equal(done.data.merged, 0);
 });
 
 test("scan errors before streaming are plain JSON", async () => {
@@ -474,4 +476,69 @@ test("logout clears both the login and the Dropbox token", async () => {
   assert.equal((await c.json("GET", "/auth/session")).body.authenticated, false);
   const again = await signedIn();
   assert.equal((await again.json("GET", "/session")).body.connected, false);
+});
+
+test("thumbnails: a token without files.content.read gets a 403 naming the permission", async () => {
+  const c = await signedIn();
+  await c.json("POST", "/token", { token: "nothumbs" });
+  const res = await c.json("GET", `/thumbnail?path=${encodeURIComponent("/products/style2/x.webp")}`);
+  assert.equal(res.status, 403);
+  assert.equal(res.body.code, "missing_scope");
+  assert.match(res.body.error, /files\.content\.read/);
+  assert.equal((await c.json("GET", "/session")).body.connected, true, "the token still works for links");
+});
+
+test("thumbnails: Dropbox's plain-text 400 for a missing scope is recognised too", async () => {
+  const c = await signedIn();
+  await c.json("POST", "/token", { token: "nothumbs400" });
+  const res = await c.json("GET", `/thumbnail?path=${encodeURIComponent("/products/style2/x.webp")}`);
+  assert.equal(res.status, 403);
+  assert.equal(res.body.code, "missing_scope");
+  assert.match(res.body.error, /"files\.content\.read" permission/);
+});
+
+test("refresh re-reads one style folder: images only, natural order, pagination followed", async () => {
+  const c = await connected();
+  const res = await c.json("POST", "/styles/refresh", { folder: "/Products/STYLE10" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.folders, ["/Products/STYLE10"]);
+  assert.deepEqual(
+    res.body.files.map((f) => f.name),
+    ["2.png", "10.png", "a.JPG", "b.jpg"],
+  );
+  assert.equal((await c.json("POST", "/styles/refresh", { folder: "" })).status, 400);
+  assert.equal((await c.json("POST", "/styles/refresh", { folder: "/Nope" })).status, 404);
+  assert.equal((await (await signedIn()).json("POST", "/styles/refresh", { folder: "/Products/STYLE10" })).body.code, "not_connected");
+});
+
+test("scan several folders: styles combined, a code in two folders merged into one style", async () => {
+  const c = await connected();
+  const events = await c.events("/scan", { paths: ["/Products", "/More", "/products"] });
+  const done = events.at(-1);
+  assert.equal(done.event, "done", JSON.stringify(done));
+  assert.deepEqual(done.data.roots, ["/Products", "/More"], "the same folder twice counts once");
+  assert.equal(events[0].data.total, 6, "4 subfolders in /Products + 2 in /More");
+  assert.deepEqual(
+    done.data.styles.map((s) => s.code),
+    ["STYLE2", "STYLE10", "Ünïcode", "NEW1"],
+  );
+  const style2 = done.data.styles.find((s) => s.code === "STYLE2");
+  assert.deepEqual(style2.folders, ["/Products/STYLE2", "/More/style2"]);
+  assert.deepEqual(style2.files.map((f) => f.name), ["x.webp", "y.png"], "images from both folders, in folder order");
+  assert.equal(done.data.merged, 1);
+  assert.equal(done.data.emptyFolders, 1);
+
+  // Refresh a merged style reads both of its folders.
+  const refreshed = await c.json("POST", "/styles/refresh", { folders: style2.folders });
+  assert.deepEqual(refreshed.body.files.map((f) => f.name), ["x.webp", "y.png"]);
+});
+
+test("scan several folders: a missing one is named, limits and validation apply", async () => {
+  const c = await connected();
+  const missing = await c.json("POST", "/scan", { paths: ["/Products", "/Nope"] });
+  assert.equal(missing.status, 404);
+  assert.match(missing.body.error, /"\/Nope"/);
+  assert.equal((await c.json("POST", "/scan", { paths: [] })).status, 400);
+  assert.equal((await c.json("POST", "/scan", { paths: [1] })).status, 400);
+  assert.equal((await c.json("POST", "/scan", { paths: Array.from({ length: 21 }, (_, i) => `/f${i}`) })).status, 413);
 });

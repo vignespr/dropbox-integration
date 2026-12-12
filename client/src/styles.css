@@ -425,3 +425,42 @@ a.image-link:hover { text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* Per-style refresh result */
+.refresh-note.ok { color: var(--success); font-weight: 500; }
+.refresh-note.error { color: var(--danger); font-weight: 500; }
+
+/* Checkboxes (style rows and Select all) */
+.checkbox {
+  display: inline-flex; align-items: center; gap: 10px; padding: 0; border: none; background: none;
+  cursor: pointer; color: var(--text); font-size: 14px;
+}
+.checkbox-box {
+  width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; flex-shrink: 0;
+  border: 2px solid var(--border-strong); background: var(--surface); color: #fff;
+  transition: background 0.15s, border-color 0.15s;
+}
+.checkbox:hover .checkbox-box { border-color: var(--primary); }
+.checkbox.on .checkbox-box { background: var(--primary); border-color: var(--primary); }
+.select-all-bar {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 12px;
+  padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.image-row.excluded { box-shadow: none; }
+.image-row.excluded .image-row-head { border-bottom: none; background: var(--surface); }
+.image-row.excluded .image-row-title { color: var(--muted); }
+
+/* Token help: permission list */
+.scope-list { margin: 8px 0; padding-left: 18px; }
+.scope-list li + li { margin-top: 4px; }
+
+/* Multiple scan folders */
+.folder-chips { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.folder-chip {
+  display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface-2); font-size: 14px; min-width: 0;
+}
+.folder-item { display: flex; align-items: center; gap: 4px; padding-left: 12px; border-radius: 8px; }
+.folder-item:hover { background: var(--surface-3); }
+.folder-item .folder-row { flex: 1; min-width: 0; padding-left: 8px; }
+.folder-item .folder-row:hover { background: none; }

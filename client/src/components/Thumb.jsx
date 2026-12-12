@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { ImageIcon, ImageOff } from "lucide-react";
 import { thumbnailUrl } from "../api.js";
+import { reportThumbFailure, reportThumbLoaded } from "../thumbIssues.js";
 
 // Thumbnails come from the server's Dropbox proxy; the browser caches them and loads them lazily.
 export default function Thumb({ path, alt }) {
@@ -18,8 +19,14 @@ export default function Thumb({ path, alt }) {
         loading="lazy"
         decoding="async"
         draggable={false}
-        onLoad={() => setState("loaded")}
-        onError={() => setState("failed")}
+        onLoad={() => {
+          setState("loaded");
+          reportThumbLoaded();
+        }}
+        onError={() => {
+          setState("failed");
+          reportThumbFailure(thumbnailUrl(path));
+        }}
       />
     </>
   );
