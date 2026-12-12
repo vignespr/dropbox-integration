@@ -1,0 +1,22 @@
+{
+  "name": "dropbox-link-generator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Internal web app: scan a Dropbox folder of style-code subfolders and generate public image share links.",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c blue,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client",
+    "start": "npm run start -w server",
+    "test": "npm test -w server"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}
